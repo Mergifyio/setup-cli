@@ -67,7 +67,32 @@ runs:
           fi
           die "could not download ${url}, see the curl error above"
         fi
-        MERGIFY_VERSION="${MERGIFY_CLI_VERSION}" MERGIFY_INSTALL_DIR="${bindir}" sh "${tmp}/install.sh"
+
+        # install.sh's curl retries timeouts and the usual server errors for
+        # minutes, but makes a single request on a status it does not know,
+        # such as the 618 that GitHub's release downloads answer now and then.
+        # install.sh then fails at once, on the download or, with curl 8.14,
+        # at its checksum. Run it again after such a failure, waiting 10, 20
+        # then 40 seconds. A try that failed after two minutes or more went
+        # through curl's own retries, and another would only add as many
+        # minutes again: give up.
+        tries=4
+        delay=10
+        try=1
+        start=${SECONDS}
+        until MERGIFY_VERSION="${MERGIFY_CLI_VERSION}" MERGIFY_INSTALL_DIR="${bindir}" sh "${tmp}/install.sh"; do
+          took=$((SECONDS - start))
+          if [ "${try}" -ge "${tries}" ]; then
+            die "install.sh failed ${tries} times, see its errors above"
+          elif [ "${took}" -ge 120 ]; then
+            die "install.sh failed after ${took} s on try ${try} of ${tries}, too long to run it again, see its errors above"
+          fi
+          echo "::warning::install.sh failed on try ${try} of ${tries}, running it again in ${delay} s"
+          sleep "${delay}"
+          try=$((try + 1))
+          delay=$((delay * 2))
+          start=${SECONDS}
+        done
 
         # Expose the binary to later steps and read the version back from it
         # (the binary reports its real version) for the action output.

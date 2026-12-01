@@ -149,6 +149,75 @@ jobs:
           echo "First attempt hung on 192.0.2.1, name restored at $(cat "$RUNNER_TEMP/first-attempt-hung") UTC"
           test "$(mergify --version | awk '{print $NF}')" = "$VERSION"
 
+  test-install-rerun:
+    timeout-minutes: 10
+    runs-on: ubuntu-26.04
+    env:
+      # A mergify-cli release whose install.sh makes a single request on a
+      # 618, so that only the action's re-run can recover from it. Out of
+      # Renovate's reach on purpose: an install.sh that retries the 618 itself
+      # would leave the re-run untested.
+      CLI_VERSION: 2026.11.26
+    steps:
+      - name: Checkout 🛎️
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Serve the release through a server that answers 618
+        run: |
+          # install.sh downloads the release from MERGIFY_BASE_URL when it is
+          # set. This server answers 618, a status curl --retry does not
+          # retry, to the first request for each tarball and to every request
+          # under /always-618/, and redirects the others to the release on
+          # GitHub.
+          python3 - > "$RUNNER_TEMP/server.log" 2>&1 <<'EOF' &
+          import http.server
+          seen = set()
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  if self.path.startswith("/always-618/") or (
+                      self.path.endswith(".tar.gz") and self.path not in seen
+                  ):
+                      seen.add(self.path)
+                      self.send_error(618)
+                      return
+                  self.send_response(302)
+                  self.send_header("Location", "https://github.com/Mergifyio/mergify-cli/releases/download" + self.path)
+                  self.end_headers()
+          http.server.HTTPServer(("127.0.0.1", 8618), Handler).serve_forever()
+          EOF
+          curl -sS --retry 10 --retry-connrefused --retry-delay 1 -o /dev/null http://127.0.0.1:8618/
+
+      - name: Install mergify-cli when every release download answers 618
+        id: gives-up
+        continue-on-error: true
+        uses: ./
+        env:
+          MERGIFY_BASE_URL: http://127.0.0.1:8618/always-618/${{ env.CLI_VERSION }}
+        with:
+          mergify_cli_version: ${{ env.CLI_VERSION }}
+
+      - name: Install mergify-cli when the first release download answers 618
+        id: install
+        uses: ./
+        env:
+          MERGIFY_BASE_URL: http://127.0.0.1:8618/${{ env.CLI_VERSION }}
+        with:
+          mergify_cli_version: ${{ env.CLI_VERSION }}
+
+      - name: Assert the installs gave up after four tries, and recovered from one 618
+        env:
+          GAVE_UP: ${{ steps.gives-up.outcome }}
+          VERSION: ${{ steps.install.outputs.mergify_cli_version }}
+        run: |
+          log="$RUNNER_TEMP/server.log"
+          cat "$log"
+          test "$GAVE_UP" = failure
+          test "$(grep -c "GET /always-618/$CLI_VERSION/[^ ]*\.tar\.gz HTTP/1\.1\" 618" "$log")" = 4
+          test "$(grep -c "GET /$CLI_VERSION/[^ ]*\.tar\.gz HTTP/1\.1\" 618" "$log")" = 1
+          grep -q "GET /$CLI_VERSION/[^ ]*\.tar\.gz HTTP/1\.1\" 302" "$log"
+          test "$VERSION" = "$CLI_VERSION"
+          test "$(mergify --version | awk '{print $NF}')" = "$VERSION"
+
   all-greens:
     if: ${{ !cancelled() }}
     needs:
@@ -156,6 +225,7 @@ jobs:
       - autodoc
       - test-install
       - test-install-retry
+      - test-install-rerun
     runs-on: ubuntu-26.04
     steps:
       - name: Verify all jobs succeeded
