@@ -5,9 +5,6 @@ on:
   push:
     branches:
       - main
-  release:
-    types:
-      - published
   workflow_dispatch:
     inputs:
       tag:
@@ -24,19 +21,27 @@ concurrency:
 
 jobs:
   release:
-    if: ${{ github.event_name != 'release' || !github.event.release.prerelease }}
     timeout-minutes: 5
     runs-on: ubuntu-26.04
-    permissions:
-      contents: write
+    # Only main deploys to it, and only its App may push a tag of this
+    # repository: a branch's workflow can neither read the key nor move v1.
+    environment: release
     env:
-      GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
+      - name: Mint the release App's token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
       - name: Release main if its default mergify-cli version is not released
         id: release
-        if: ${{ github.event_name != 'release' && !inputs.tag }}
+        if: ${{ !inputs.tag }}
         env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           set -euo pipefail
@@ -82,7 +87,7 @@ jobs:
           # as a minor and moving the major tag onto it.
           messages=$(gh api "repos/$REPO/compare/$latest...$GITHUB_SHA" --jq '.commits[].commit.message')
           if grep -qE '^[a-z]+(\([^)]*\))?!:|^BREAKING[ -]CHANGE:' <<< "$messages"; then
-            echo "::error::A breaking change landed since $latest: release the next major by hand"
+            echo "::error::A breaking change landed since $latest: the next major needs this workflow to cut it"
             exit 1
           fi
           # On an existing tag the API ignores --target and publishes the
@@ -115,14 +120,14 @@ jobs:
           echo "Released $next at $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # `uses: Mergifyio/setup-cli@v1` resolves the v1 tag, so it has to follow
-      # every v1.x.y release or users silently stay on an old one. It also runs
-      # on every push: a release created with GITHUB_TOKEN triggers no
-      # `release` workflow, and a move that failed is repaired by the next run.
+      # every v1.x.y release or users silently stay on an old one. It runs on
+      # every push, so a move that failed is repaired by the next run.
       - name: Point the major tag at the latest release of that major
         env:
-          TAG: ${{ steps.release.outputs.tag || inputs.tag || github.event.release.tag_name }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.release.outputs.tag || inputs.tag }}
           # Empty on a dispatch with a tag: that one only picks the major.
-          RELEASED: ${{ steps.release.outputs.tag || github.event.release.tag_name }}
+          RELEASED: ${{ steps.release.outputs.tag }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^(v[0-9]+)\.[0-9]+\.[0-9]+$ ]]; then
@@ -131,20 +136,22 @@ jobs:
           fi
           major="${BASH_REMATCH[1]}"
 
-          # Use the newest published release of the major rather than $TAG, so
-          # a patch release on an older minor never moves the tag backwards.
-          # $RELEASED is counted on its own: the releases list can take a
-          # second or two to show a release created moments ago.
+          # Use the newest release tag of the major rather than $TAG, so a
+          # patch release on an older minor never moves the tag backwards.
+          # Tags, not releases: only this workflow's App pushes a tag, while
+          # anyone with write access can delete a release or mark it a
+          # prerelease, which would make an older one the newest. $RELEASED is
+          # counted on its own, in case the new tag is not listed yet.
           latest=$(
             {
               echo "$RELEASED"
-              gh api --paginate "repos/$REPO/releases" \
-                --jq '.[] | select((.draft or .prerelease) | not) | .tag_name'
+              gh api --paginate "repos/$REPO/git/matching-refs/tags/$major." \
+                --jq '.[].ref | ltrimstr("refs/tags/")'
             } | { grep -E "^${major}\.[0-9]+\.[0-9]+$" || true; } \
               | sort -V | tail -n 1
           )
           if [ -z "$latest" ]; then
-            echo "::error::No published $major.x.y release found"
+            echo "::error::No $major.x.y release tag found"
             exit 1
           fi
           sha=$(gh api "repos/$REPO/commits/refs/tags/$latest" --jq .sha)
