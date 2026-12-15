@@ -33,15 +33,6 @@ runs:
 
         die() { echo "::error::$1" >&2; exit 1; }
 
-        # For a pinned version, fetch the installer from that release tag (its
-        # asset naming matches the binary it installs); for `latest`/empty,
-        # fetch it from `main` and let the installer resolve the latest release.
-        if [ -z "${MERGIFY_CLI_VERSION}" ] || [ "${MERGIFY_CLI_VERSION}" = "latest" ]; then
-          ref="main"
-        else
-          ref="${MERGIFY_CLI_VERSION}"
-        fi
-
         bindir="${RUNNER_TEMP}/mergify-cli-bin"
 
         # Install via the CLI's own installer: it owns platform detection, asset
@@ -51,21 +42,51 @@ runs:
         # install.sh supports Linux and macOS only.
         tmp=$(mktemp -d)
         trap 'rm -rf "${tmp}"' EXIT
-        url="https://raw.githubusercontent.com/${REPO}/${ref}/install.sh"
-        # raw.githubusercontent.com answers a 503 or a 504 now and then: retry
-        # those and timeouts the way install.sh retries its own downloads, the
-        # wait doubling from one second. The two timeouts make a stalled
-        # connection or answer a retried timeout, and --retry-max-time stops
-        # the retries after five minutes, even when a Retry-After header asks
-        # for longer. A 404 fails at once. curl 8.14 exits 0 on an error it
-        # does not retry, such as that 404, so the status code is checked too.
-        if ! status=$(curl -fsSL --retry 8 --retry-max-time 300 --connect-timeout 10 --max-time 30 \
-          -w '%{http_code}' -o "${tmp}/install.sh" "${url}") || [ "${status}" != 200 ]; then
-          # On main, a 404 is not the input's fault.
-          if [ "${status}" = 404 ] && [ "${ref}" != main ]; then
-            die "${url} does not exist: mergify_cli_version ${ref} is not a mergify-cli release that ships install.sh"
+
+        # Download $1 to ${tmp}/install.sh, setting `status` to the HTTP code
+        # and `landed` to the URL curl ended on once redirects are followed.
+        # GitHub answers a 503 or a 504 now and then: retry those and timeouts
+        # the way install.sh retries its own downloads, the wait doubling from
+        # one second. The two timeouts make a stalled connection or answer a
+        # retried timeout, and --retry-max-time stops the retries after five
+        # minutes, even when a Retry-After header asks for longer. A 404 fails
+        # at once. curl 8.14 exits 0 on an error it does not retry, such as
+        # that 404, so the status code is checked too.
+        fetch() {
+          local out rc=0
+          out=$(curl -fsSL --retry 8 --retry-max-time 300 --connect-timeout 10 --max-time 30 \
+            -w '%{http_code} %{url_effective}' -o "${tmp}/install.sh" "$1") || rc=$?
+          status=${out%% *}
+          landed=${out#* }
+          [ "${rc}" = 0 ] && [ "${status}" = 200 ]
+        }
+
+        # Take the installer published with the release: mergify-cli's
+        # releases are immutable, its branches are not.
+        if [ -z "${MERGIFY_CLI_VERSION}" ] || [ "${MERGIFY_CLI_VERSION}" = "latest" ]; then
+          url="https://github.com/${REPO}/releases/latest/download/install.sh"
+        else
+          url="https://github.com/${REPO}/releases/download/${MERGIFY_CLI_VERSION}/install.sh"
+        fi
+        if ! fetch "${url}"; then
+          [ "${status}" = 404 ] || die "could not download ${url}, see the curl error above"
+          # Releases cut before install.sh became one of their assets have
+          # none: take the script from the release's tag instead. `latest`
+          # redirects to the latest release's own download URL, so the tag is
+          # read off the URL curl landed on. refs/tags/, because a bare name
+          # resolves to a branch of the same name first.
+          tag=${landed#"https://github.com/${REPO}/releases/download/"}
+          tag=${tag%/install.sh}
+          case "${tag}" in
+            "" | */*) die "${url} does not exist" ;;
+          esac
+          raw_url="https://raw.githubusercontent.com/${REPO}/refs/tags/${tag}/install.sh"
+          if ! fetch "${raw_url}"; then
+            if [ "${status}" = 404 ]; then
+              die "neither ${url} nor ${raw_url} exists: ${tag} is not a mergify-cli release that ships install.sh"
+            fi
+            die "could not download ${raw_url}, see the curl error above"
           fi
-          die "could not download ${url}, see the curl error above"
         fi
         MERGIFY_VERSION="${MERGIFY_CLI_VERSION}" MERGIFY_INSTALL_DIR="${bindir}" sh "${tmp}/install.sh"
 

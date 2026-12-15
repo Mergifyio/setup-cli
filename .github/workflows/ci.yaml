@@ -123,16 +123,17 @@ jobs:
       - name: Checkout 🛎️
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Point raw.githubusercontent.com at an address that never answers
+      - name: Point github.com at an address that never answers
         run: |
           # 192.0.2.1 is reserved for documentation (RFC 5737): a connection
-          # to it hangs, so the first download of install.sh times out.
-          echo "192.0.2.1 raw.githubusercontent.com" | sudo tee -a /etc/hosts
+          # to it hangs, so the first download of install.sh, from the
+          # release on github.com, times out.
+          echo "192.0.2.1 github.com" | sudo tee -a /etc/hosts
           # Restore the name once curl is seen connecting to the dead address,
           # so the install can only succeed on a later attempt.
           restore_after_first_attempt() {
             until ss -tnH state syn-sent dst 192.0.2.1 | grep -q .; do sleep 0.2; done
-            sudo sed -i "/raw.githubusercontent.com/d" /etc/hosts
+            sudo sed -i "/^192\.0\.2\.1 github\.com$/d" /etc/hosts
             date -u +%T > "$RUNNER_TEMP/first-attempt-hung"
           }
           restore_after_first_attempt > /dev/null 2>&1 &
